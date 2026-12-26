@@ -1,8 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
 import { EnvironmentId, RuntimeRequestId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import type { Step } from "../testkit/story/Step.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 
@@ -1146,17 +1149,52 @@ describe("Regressions: Steering & Stop Safety", () => {
     },
   );
 
-  it.effect(
-    "[#66535] a completion reported while a stopped turn's history is checked is kept",
-    () => {
+  it.effect.each(["stored", "being stored"] as const)(
+    "[#66535] keeps a stopped turn's completion %s during its history check",
+    (report) => {
       const thread = Thread.ref("stopped-history-check");
       const completed = Story.projection(thread, ({ providerTurns }) => {
         assert.equal(providerTurns[0]?.status, "completed");
         assert.isUndefined(providerTurns[0]?.promptDropped);
       });
+      // In one ordering the provider has reported the end, but ingestion is still reading
+      // the turn it will update when the history check answers.
+      const reading = Deferred.makeUnsafe<void>();
+      const release = Deferred.makeUnsafe<void>();
+      const completion = Provider.turnCompleted(thread);
+      const answer = Story.succeed(Provider.nativeTurnKept, false);
+      const pending = report === "being stored";
+      const finishCheck: Step =
+        pending && answer._tag === "Answer"
+          ? {
+              ...answer,
+              answer: Effect.fn("test.finishHistoryCheck")(function* (calls) {
+                yield* Deferred.await(reading);
+                yield* answer.answer(calls);
+                yield* TestClock.adjust(0);
+                yield* Deferred.succeed(release, undefined);
+              }),
+            }
+          : answer;
+      let hold = false;
       return Story.make({
         name: "stopped-history-check",
         providers: { codex: { scriptNativeTurnKept: true } },
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getThreadRecords: Effect.fn("test.readStoppedTurn")(function* (id, fields, filter) {
+            if (
+              hold &&
+              fields.join() === "providerTurns" &&
+              filter?.providerTurnIds?.length === 1
+            ) {
+              hold = false;
+              yield* Deferred.succeed(reading, undefined);
+              yield* Deferred.await(release);
+            }
+            return yield* store.getThreadRecords(id, fields, filter);
+          }),
+        }),
       })(
         Story.runningTurn(thread, "first"),
         Story.when(Thread.stop(thread)),
@@ -1166,11 +1204,25 @@ describe("Regressions: Steering & Stop Safety", () => {
         Story.runs(thread, ["interrupted"]),
         Story.when(Thread.send(thread, "second")),
         Story.call(Provider.nativeTurnKept, { threadId: thread }),
-        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(
+          pending
+            ? {
+                ...completion,
+                // Send the event without waiting for the projection to change.
+                build: (turn, ctx) =>
+                  completion.build(turn, ctx).pipe(
+                    Effect.map(({ events }) => {
+                      hold = true;
+                      return { events };
+                    }),
+                  ),
+              }
+            : completion,
+        ),
+        ...(pending ? [] : [completed]),
+        finishCheck,
         completed,
-        Story.succeed(Provider.nativeTurnKept, false),
-        completed,
-        Story.turnStarts(thread, /second/),
+        Story.turnStarts(thread, "second"),
         Story.emit(Provider.turnCompleted(thread)),
       );
     },

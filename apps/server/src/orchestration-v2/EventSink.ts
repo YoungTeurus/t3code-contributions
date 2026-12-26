@@ -1029,6 +1029,11 @@ const layerBase: Layer.Layer<
           "orchestration_v2.thread_id": input.threadId,
         });
 
+        // A terminal report may already be in the provider stream but not yet stored. Let
+        // ingestion finish before taking the write transaction it needs.
+        const stopped = input.whileProviderTurnsStopped;
+        if (stopped !== undefined) yield* coordinator.awaitTurnReports(stopped);
+
         return yield* commitThenPublish(
           [input.threadId, ...projectedThreadIds(input.events)],
           Effect.gen(function* () {
@@ -1074,15 +1079,16 @@ const layerBase: Layer.Layer<
               }
             }
 
-            if (input.whileProviderTurnsStopped !== undefined) {
+            if (stopped !== undefined) {
               const reported = yield* sql`
                 SELECT 1
                 FROM orchestration_v2_projection_provider_turns
-                WHERE provider_turn_id IN ${sql.in(input.whileProviderTurnsStopped)}
+                WHERE provider_turn_id IN ${sql.in(stopped)}
                   AND status NOT IN ('cancelled', 'interrupted')
                 LIMIT 1
               `;
-              if (reported.length > 0) {
+              // A report could have arrived while waiting for earlier snapshots or the writer.
+              if (reported.length > 0 || stopped.some(coordinator.isReportingTurn)) {
                 return {
                   committed: false as const,
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
