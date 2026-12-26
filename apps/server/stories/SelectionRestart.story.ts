@@ -424,6 +424,30 @@ describe("Regressions: Selection Restart & Workspace Handoff", () => {
     },
   );
 
+  it.effect("[#66535] an old turn can finish while the provider checks its history", () => {
+    const thread = Thread.ref("late-completion");
+    return Story.make({
+      name: "late-completion",
+      providers: { codex: { scriptNativeTurnKept: true } },
+    })(
+      Story.runningTurn(thread, "first"),
+      Story.when(Thread.stop(thread)),
+      Story.call(Provider.interruptTurn, { threadId: thread }),
+      Story.succeed(Provider.interruptTurn),
+      Story.advance("3 seconds"),
+      Story.runs(thread, ["interrupted"]),
+      Story.when(Thread.send(thread, "second")),
+      Story.call(Provider.nativeTurnKept, { threadId: thread }),
+      Story.emit(Provider.turnCompleted(thread, { afterStop: true })),
+      Story.succeed(Provider.nativeTurnKept, false),
+      Story.turnStarts(thread, "second"),
+      Story.projection(thread, ({ providerTurns }) => {
+        assert.equal(providerTurns[0]?.status, "completed");
+        assert.isNotTrue(providerTurns[0]?.promptDropped);
+      }),
+    );
+  });
+
   it.effect(
     "[#66454] recovering a stopped turn keeps a late report that its prompt was dropped",
     () => {

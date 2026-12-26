@@ -270,6 +270,8 @@ export const ProviderEvents = {
     options: {
       readonly retainRequests?: ReadonlyArray<string>;
       readonly childTurnsContinue?: true;
+      /** A late report updates only the provider turn when Stop already ended the run. */
+      readonly afterStop?: true;
     } = {},
   ) =>
     builder(threadId, "turn completed", (turn) =>
@@ -288,7 +290,7 @@ export const ProviderEvents = {
             ...retained(options.retainRequests),
           },
         ],
-        ingested: runIs(turn, "completed"),
+        ingested: options.afterStop ? providerTurnIs(turn, "completed") : runIs(turn, "completed"),
       }),
     ),
 

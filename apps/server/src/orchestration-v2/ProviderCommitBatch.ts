@@ -1,3 +1,4 @@
+import type { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -26,6 +27,13 @@ export const enabled = Config.Boolean("T3CODE_PROVIDER_COMMIT_BATCHING").pipe(
   Config.withDefault(true),
   Effect.orDie,
 );
+
+type TurnReport = Extract<
+  ProviderAdapterEvent,
+  { readonly type: "turn.terminal" | "provider_turn.updated" }
+>;
+const isTurnReport = (event: { readonly type: string }): event is TurnReport =>
+  event.type === "turn.terminal" || event.type === "provider_turn.updated";
 
 type Snapshot =
   | {
@@ -449,6 +457,15 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
       );
     });
   });
+  // Terminal reports run outside the snapshot batch. A stopped turn's history
+  // check needs its own earlier reports, never another turn's or the consumer's after-work.
+  const reporting = new Map<Deferred.Deferred<void>, string>();
+  const isReportingTurn = (turnId: string) => reporting.values().some((id) => id === turnId);
+  const awaitTurnReports = Effect.fnUntraced(function* (ids: ReadonlyArray<string>) {
+    for (const [done, id] of Array.from(reporting)) {
+      if (ids.includes(id)) yield* Deferred.await(done);
+    }
+  });
   const consume = Effect.fnUntraced(function* <A extends { readonly type: string }, E, R, E2, R2>(
     source: Stream.Stream<A, E, R>,
     process: (event: A) => Effect.Effect<void, E2, R2>,
@@ -460,11 +477,35 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     priority?: StreamPriority,
   ) {
     const batches = Effect.isEffect(canBatch) ? () => canBatch : canBatch;
+    // Each control stops this stream's read-ahead until it is processed.
+    let pendingReport: Deferred.Deferred<void> | undefined;
+    const finishReport = Effect.suspend(() => {
+      if (pendingReport === undefined) return Effect.void;
+      const done = pendingReport;
+      pendingReport = undefined;
+      reporting.delete(done);
+      return Deferred.succeed(done, undefined);
+    });
+    const control = (event: A) => {
+      if (!isTurnReport(event)) return process(event);
+      if (
+        event.type === "provider_turn.updated" &&
+        (event.providerTurn.status === "running" || event.providerTurn.status === "pending")
+      )
+        return process(event);
+      pendingReport = Deferred.makeUnsafe<void>();
+      reporting.set(
+        pendingReport,
+        event.type === "turn.terminal" ? event.providerTurnId : event.providerTurn.id,
+      );
+      return process(event).pipe(Effect.ensuring(finishReport));
+    };
     if (!enabled)
       return yield* source.pipe(
-        Stream.mapEffect((event) => process(event).pipe(Effect.andThen(after))),
+        Stream.mapEffect((event) => control(event).pipe(Effect.andThen(after))),
         Stream.takeUntil(Boolean),
         Stream.runDrain,
+        Effect.ensuring(finishReport),
       );
     const stream: StreamState = {
       owner: { active: true },
@@ -511,7 +552,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               const event = signal.event;
               reply = Effect.sync(() => {
                 stream.finishing = false;
-              }).pipe(Effect.andThen(process(event)), Effect.as(false));
+              }).pipe(Effect.andThen(control(event)), Effect.as(false));
               check = true;
               resume = Deferred.await(processed);
             }
@@ -539,10 +580,11 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
         Effect.gen(function* () {
           stream.owner.active = false;
           streams.delete(stream);
+          yield* finishReport;
           for (const job of stream.jobs.splice(0)) yield* job.cancel;
         }),
       ),
     );
   });
-  return { barrier, consume };
+  return { barrier, consume, awaitTurnReports, isReportingTurn };
 });

@@ -181,8 +181,8 @@ export interface EventSinkV2Shape {
     readonly loadedFromBackgroundTasks?: OrchestrationV2ProviderThread["pendingBackgroundTasks"];
     /** Like writeWithEffects' keepStoredContextUsage. */
     readonly keepStoredContextUsage?: boolean;
-    /** Leaves out each provider-turn.updated whose stored turn has already ended. */
-    readonly keepEndedProviderTurns?: boolean;
+    /** Recheck a recovery write after any provider reports that are already queued. */
+    readonly providerTurnRecovery?: "interrupt-running" | "mark-dropped";
   }) => Effect.Effect<
     {
       readonly committed: boolean;
@@ -704,6 +704,37 @@ const layerBase: Layer.Layer<
       return rows.length > 0;
     });
 
+    const recheckDroppedPrompts = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      providerTurnIds: ReadonlyArray<ProviderTurnId>,
+    ) {
+      const current = yield* projectionStore.getThreadRecords(threadId, ["providerTurns"], {
+        providerTurnIds,
+      });
+      const stored = new Map(current.providerTurns.map((turn) => [turn.id, turn]));
+      const checked: Array<OrchestrationV2DomainEvent> = [];
+      for (const event of events) {
+        if (event.type !== "provider-turn.updated") {
+          checked.push(event);
+          continue;
+        }
+        // A late completion changes which prompts and inline handoffs to resend.
+        // Leave the entire chain alone so the start can read it again.
+        const turn = stored.get(event.payload.id);
+        if (
+          // A report may have arrived while this write waited for the database.
+          coordinator.isReportingTurn(event.payload.id) ||
+          turn?.status !== event.payload.status ||
+          turn.nativeThreadRef?.nativeId !== event.payload.nativeThreadRef?.nativeId ||
+          turn.nativeTurnRef?.nativeId !== event.payload.nativeTurnRef?.nativeId
+        )
+          return [];
+        checked.push({ ...event, payload: { ...turn, promptDropped: true } });
+      }
+      return checked;
+    });
+
     const normalizeEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
@@ -1027,6 +1058,13 @@ const layerBase: Layer.Layer<
           "orchestration_v2.thread_id": input.threadId,
         });
 
+        const dropping =
+          input.providerTurnRecovery === "mark-dropped"
+            ? input.events.flatMap((event) =>
+                event.type === "provider-turn.updated" ? [event.payload.id] : [],
+              )
+            : undefined;
+        if (dropping !== undefined) yield* coordinator.awaitTurnReports(dropping);
         return yield* commitThenPublish(
           [input.threadId, ...projectedThreadIds(input.events)],
           Effect.gen(function* () {
@@ -1073,13 +1111,15 @@ const layerBase: Layer.Layer<
             }
 
             const requested =
-              input.keepEndedProviderTurns === true
+              input.providerTurnRecovery === "interrupt-running"
                 ? yield* Effect.filter(input.events, (event) =>
                     event.type === "provider-turn.updated"
                       ? Effect.map(isStoredProviderTurnEnded(event.payload.id), (ended) => !ended)
                       : Effect.succeed(true),
                   )
-                : input.events;
+                : dropping !== undefined
+                  ? yield* recheckDroppedPrompts(input.threadId, input.events, dropping)
+                  : input.events;
             const events =
               input.expectedStatus === "starting"
                 ? yield* Effect.forEach(requested, (event) =>

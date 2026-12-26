@@ -1,5 +1,10 @@
 import { assert, it } from "@effect/vitest";
-import { MessageId, ProviderTurnId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  MessageId,
+  ProviderThreadId,
+  ProviderTurnId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -264,22 +269,42 @@ it.effect.each([{ streams: 10, updates: 10 }])(
     }),
 );
 
-it.effect("does not hold the shared worker while one consumer checks background work", () =>
+it.effect("history waits for the turn report but not for background checks", () =>
   Effect.gen(function* () {
+    const turnId = ProviderTurnId.make("stopped");
+    const received = yield* Deferred.make<void>();
+    const store = yield* Deferred.make<void>();
     const checking = yield* Deferred.make<void>();
     const release = yield* Deferred.make<void>();
     const coordinator = yield* ProviderCommitBatch.make((work) => work, true);
     const consumer = yield* coordinator
       .consume(
-        Stream.make(control),
-        () => Effect.void,
+        Stream.make({
+          type: "turn.terminal",
+          driver,
+          providerThreadId: ProviderThreadId.make("thread"),
+          providerTurnId: turnId,
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        } satisfies ProviderAdapter.ProviderAdapterEvent),
+        () => Deferred.succeed(received, undefined).pipe(Effect.andThen(Deferred.await(store))),
         Deferred.succeed(checking, undefined).pipe(
           Effect.andThen(Deferred.await(release)),
           Effect.as(true),
         ),
       )
       .pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* Deferred.await(received);
+    const history = yield* coordinator
+      .awaitTurnReports([turnId])
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* coordinator.awaitTurnReports(["another-turn"]);
+    assert.isUndefined(history.pollUnsafe());
+    yield* Deferred.succeed(store, undefined);
     yield* Deferred.await(checking);
+    yield* Fiber.join(history);
     assert.equal(
       yield* coordinator.barrier(Effect.succeed("another run can commit")),
       "another run can commit",

@@ -1715,7 +1715,7 @@ export const layer: Layer.Layer<
           runId: run.id,
           activeAttemptId: attempt.id,
           expectedStatus: "starting",
-          keepEndedProviderTurns: true,
+          providerTurnRecovery: "interrupt-running",
           events: repairEvents,
         });
         if (!repaired.committed) return;
@@ -1936,6 +1936,7 @@ export const layer: Layer.Layer<
           runId: run.id,
           activeAttemptId: attempt.id,
           expectedStatus: "starting",
+          providerTurnRecovery: "mark-dropped",
           events: [
             ...(yield* Effect.forEach(droppedCutTurns, (dropped) =>
               Effect.map(allocateEventId(), (id) => ({
@@ -4048,10 +4049,8 @@ export const layer: Layer.Layer<
                 : undefined;
             const cwd = thread.worktreePath ?? project?.workspaceRoot;
             const shared = project ? yield* sharedCheckoutRoots(project, policyPaths) : undefined;
-            // Settling a turn a restart cut off, or moving to a compacted session, changes what a
-            // start reads, so it starts again; each can happen once.
             const firstAttempt = start(input, captureStartingRun, admissionValid, shared?.paths);
-            // The repair leaves no abandoned turn running, so this too can happen only once.
+            // The repair leaves no abandoned turn running, so one reload covers it.
             const startAttempt = firstAttempt.pipe(
               Effect.filterOrElse(
                 (started) => started !== ABANDONED_TURN_ENDED,
@@ -4059,16 +4058,10 @@ export const layer: Layer.Layer<
               ),
               Effect.map((started) => (started === ABANDONED_TURN_ENDED ? undefined : started)),
             );
+            // Several stopped turns can settle in succession before this run starts.
+            // Each pass observed a newer outcome, marked a prompt dropped or switched sessions.
             const startSettled = startAttempt.pipe(
-              Effect.filterOrElse(
-                (started) => started !== CUT_TURN_SETTLED,
-                () => startAttempt,
-              ),
-              Effect.filterOrElse(
-                (started) => started !== CUT_TURN_SETTLED,
-                () => startAttempt,
-              ),
-              Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
+              Effect.repeat({ while: (started) => started === CUT_TURN_SETTLED }),
             );
             if (cwd === undefined) return yield* startSettled;
             const resolvedCwd = path.resolve(cwd);
