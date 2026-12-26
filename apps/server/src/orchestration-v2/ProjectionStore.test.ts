@@ -8259,12 +8259,34 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             WHERE thread_id = ${id}`;
         }
       }
+      // Work on a provider thread with no app thread must not hide other threads' known statuses.
+      const owner = ThreadId.make("thread:known-status:running");
+      const detached = ProviderThreadId.make("provider:known-status:detached");
+      yield* store.apply(
+        providerThreadUpdatedEvent(
+          "event:known-status:detached",
+          makeProviderThread(owner, detached, at, {
+            appThreadId: null,
+            ownerNodeId: NodeId.make("node:known-status"),
+            pendingBackgroundTasks: [{ taskId: "shell", kind: "command" }],
+          }),
+          at,
+          owner,
+        ),
+      );
       const everyStatus = ["idle", "completed", "interrupted", "cancelled", "failed"] as const;
-      const listed = [
-        ...(yield* store.listActiveThreads(projectId, false, undefined, false, everyStatus)),
-        ...(yield* store.listActiveThreads(projectId, false, undefined, true, everyStatus)),
-      ];
-      const failed = yield* store.listActiveThreads(projectId, false, undefined, false, ["failed"]);
+      const [active, archived, failed] = yield* Effect.all([
+        store.listActiveThreads(projectId, false, undefined, false, everyStatus),
+        store.listActiveThreads(projectId, false, undefined, true, everyStatus),
+        store.listActiveThreads(projectId, false, undefined, false, ["failed"]),
+      ]).pipe(
+        Effect.ensuring(
+          Effect.orDie(
+            sql`DELETE FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ${detached}`,
+          ),
+        ),
+      );
+      const listed = [...active, ...archived];
       assert.sameMembers(
         failed.map((entry) => entry.id.split(":").at(-1)),
         ["failed", "failed-last", "running"],

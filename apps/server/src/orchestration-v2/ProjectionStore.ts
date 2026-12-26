@@ -14566,7 +14566,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       OR t.thread_id IN (
         SELECT provider_thread.thread_id
         FROM orchestration_v2_projection_provider_threads provider_thread
-        WHERE ${providerThreadHasPendingTasksSql}
+        -- A NULL here makes IN return NULL for every unrelated thread.
+        WHERE provider_thread.thread_id IS NOT NULL AND ${providerThreadHasPendingTasksSql}
       )
       -- One list for the whole read: only watch candidates parse their links. CASE, not AND:
       -- SQLite 3.50 evaluates both AND operands here.
