@@ -1552,7 +1552,7 @@ it.live("adds a repository to an existing task folder on the thread's branch", (
       const moved = path.join(tmp, "web-moved");
       yield* run(web, "worktree", "move", webWorktree, moved);
       yield* fileSystem.copy(moved, webWorktree);
-      const refused = yield* taskFolders
+      const restoreError = taskFolders
         .restore({
           taskFolder: (yield* taskFolders.find(root))!,
           branch: "feature",
@@ -1560,8 +1560,26 @@ it.live("adds a repository to an existing task folder on the thread's branch", (
           recreate: () => Effect.die("an existing checkout is never recreated"),
         })
         .pipe(Effect.flip);
+      const draft = path.join(webWorktree, "draft.md");
+      yield* fileSystem.writeFileString(draft, "mine\n");
+      const copied = yield* restoreError;
+      assert.equal(copied._tag, "TaskFolderWorktreeLinkError");
+      assert.include(copied.message, "Git worktree link for the web folder");
+
+      // The copied worktree can also point to a registration Git no longer has.
+      yield* fileSystem.writeFileString(
+        path.join(webWorktree, ".git"),
+        `gitdir: ${path.join(web, ".git", "worktrees", "missing")}\n`,
+      );
+      assert.equal((yield* restoreError)._tag, "TaskFolderWorktreeLinkError");
+      assert.equal(yield* fileSystem.readFileString(draft), "mine\n");
+
+      // Only a manually tracked repository still needs its worktree after a clone replaces it.
+      state.trackedFolders = tracked(web);
+      yield* fileSystem.rename(webWorktree, path.join(tmp, "web-copy"));
+      yield* run(tmp, "clone", "--no-local", web, webWorktree);
       assert.equal(
-        refused.message,
+        (yield* restoreError).message,
         "The web folder holds a separate checkout instead of the thread's worktree. Move it away and try again.",
       );
     }),

@@ -402,7 +402,8 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
           Effect.mapError((cause) =>
             cause._tag === "WorktreeRecreateError" ||
             cause._tag === "WorktreeRecreateNoBaseError" ||
-            cause._tag === "TaskFolderCheckoutBlockedError"
+            cause._tag === "TaskFolderCheckoutBlockedError" ||
+            cause._tag === "TaskFolderWorktreeLinkError"
               ? cause
               : new WorktreeRecreateError({ worktreePath, branch, cause }),
           ),
@@ -460,7 +461,8 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
 type RestoreError =
   | WorktreeRecreateError
   | WorktreeRecreateNoBaseError
-  | TaskFolders.TaskFolderCheckoutBlockedError;
+  | TaskFolders.TaskFolderCheckoutBlockedError
+  | TaskFolders.TaskFolderWorktreeLinkError;
 
 export class ThreadWorktreeRestore extends Context.Service<
   ThreadWorktreeRestore,

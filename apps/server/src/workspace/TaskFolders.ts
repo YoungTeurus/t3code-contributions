@@ -286,7 +286,10 @@ export class TaskFolders extends Context.Service<
       /** The thread's branch, for a project that lays its folder out with its own command. */
       readonly branch: string;
       readonly recreate: (checkout: TaskFolderCheckout) => Effect.Effect<void, E>;
-    }) => Effect.Effect<void, TaskFolderError | TaskFolderCheckoutBlockedError | E>;
+    }) => Effect.Effect<
+      void,
+      TaskFolderError | TaskFolderCheckoutBlockedError | TaskFolderWorktreeLinkError | E
+    >;
     /** The project's layout commands as its `t3.json` holds them now, and whether each is approved. */
     readonly layoutCommands: (
       projectId: ProjectId,
@@ -296,18 +299,31 @@ export class TaskFolders extends Context.Service<
 
 const isTaskFolderError = Schema.is(TaskFolderError);
 
+const checkoutFields = {
+  worktreePath: Schema.String,
+  /** The folder relative to the thread's folder, empty for that folder itself. */
+  folder: Schema.String,
+};
+
 /** A checkout that is not the thread's worktree sits where one of its worktrees belongs. */
 export class TaskFolderCheckoutBlockedError extends Schema.TaggedError<TaskFolderCheckoutBlockedError>()(
   "TaskFolderCheckoutBlockedError",
-  {
-    worktreePath: Schema.String,
-    /** The folder as the user knows it: relative to the thread's folder, empty for that folder itself. */
-    folder: Schema.String,
-  },
+  checkoutFields,
 ) {
   override get message(): string {
     const folder = this.folder === "" ? "The thread's folder" : `The ${this.folder} folder`;
     return `${folder} holds a separate checkout instead of the thread's worktree. Move it away and try again.`;
+  }
+}
+
+/** The checkout points into this repository, but its registration does not point back. */
+export class TaskFolderWorktreeLinkError extends Schema.TaggedError<TaskFolderWorktreeLinkError>()(
+  "TaskFolderWorktreeLinkError",
+  checkoutFields,
+) {
+  override get message(): string {
+    const folder = this.folder === "" ? "the thread's folder" : `the ${this.folder} folder`;
+    return `T3 Code can't verify the Git worktree link for ${folder}. Leave the files in place and check the source repository's worktree list.`;
   }
 }
 
@@ -675,12 +691,12 @@ const make = Effect.gen(function* () {
     return common === "" ? gitDir : path.resolve(gitDir, common);
   });
 
-  // What a layout command leaves must be a checkout this service can later remove, restore and
-  // rename: a worktree linked to the repository, on the thread's branch. Null when it is.
-  /** The checkout's own Git directory when it is a worktree linked to its repository. */
-  const linkedGitDir = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
+  // A worktree can still point into this repository after Git lost or reused its registration.
+  const worktreeLink = Effect.fnUntraced(function* (
+    checkout: TaskFolderCheckout,
+  ): Effect.fn.Return<"linked" | "broken" | "other"> {
     const resolved = yield* gitDirPointer(checkout.worktreePath);
-    if (resolved === null) return null;
+    if (resolved === null) return "other";
     const realResolved = yield* real(resolved);
     if (
       !isWithinRoot(
@@ -689,20 +705,19 @@ const make = Effect.gen(function* () {
         path.join(yield* comparable(yield* commonGitDir(checkout.repositoryPath)), "worktrees"),
       )
     )
-      return null;
+      return "other";
     // Git registers one path per worktree: a copy of the checkout elsewhere points here too.
     const registered = (yield* fileSystem
       .readFileString(path.join(resolved, "gitdir"))
       .pipe(Effect.orElseSucceed(() => ""))).trim();
-    return registered !== "" &&
+    return path.basename(registered) === ".git" &&
       (yield* comparable(path.dirname(path.resolve(realResolved, registered)))) ===
         (yield* comparable(checkout.worktreePath))
-      ? resolved
-      : null;
+      ? "linked"
+      : "broken";
   });
   const unadoptable = Effect.fnUntraced(function* (checkout: TaskFolderCheckout, branch: string) {
-    const resolved = yield* linkedGitDir(checkout);
-    if (resolved === null)
+    if ((yield* worktreeLink(checkout)) !== "linked")
       return `${checkout.worktreePath} is not a Git worktree of ${checkout.repositoryPath}`;
     // Asked of Git: a reftable repository's HEAD file names no branch.
     const head = yield* git
@@ -2093,7 +2108,7 @@ const make = Effect.gen(function* () {
   }) {
     const restoreFailed = fail("create", "Could not restore the worktrees");
     const unlinked = yield* Effect.filter(taskFolder.repositories, (repository) =>
-      linkedGitDir(repository).pipe(Effect.map((gitDir) => gitDir === null)),
+      worktreeLink(repository).pipe(Effect.map((link) => link !== "linked")),
     );
     // A found repository can be deleted from the project, or a package manager can replace its
     // worktree with a clone. The thread resumes without it, unless the project tracks it by hand.
@@ -2165,14 +2180,18 @@ const make = Effect.gen(function* () {
     }
     const recreateMissing = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
       if (yield* isRepository(checkout.worktreePath)) {
-        // Another checkout in its place is not the thread's: resuming there would work on it.
-        if ((yield* linkedGitDir(checkout)) !== null) return;
-        return yield* new TaskFolderCheckoutBlockedError({
+        // Never resume in a different checkout or recreate over a worktree with a broken link.
+        const link = yield* worktreeLink(checkout);
+        if (link === "linked") return;
+        const target = {
           worktreePath: checkout.worktreePath,
           folder: isWithinRoot(path, checkout.worktreePath, taskFolder.projectPath)
             ? path.relative(taskFolder.projectPath, checkout.worktreePath)
             : checkout.worktreePath,
-        });
+        };
+        return yield* link === "broken"
+          ? new TaskFolderWorktreeLinkError(target)
+          : new TaskFolderCheckoutBlockedError(target);
       }
       // A parent it cannot make fails `recreate` too, which reports the checkout it was for.
       yield* fileSystem
