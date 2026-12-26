@@ -1175,4 +1175,54 @@ describe("Regressions: Steering & Stop Safety", () => {
       );
     },
   );
+
+  it.effect(
+    "[#66630] starts the next message when earlier prompts are recovered one at a time",
+    () => {
+      const thread = Thread.ref("stopped-checkpoints");
+      const stop = [Story.when(Thread.stop(thread)), ...Story.turnInterrupts(thread)];
+      const read = Story.call(Provider.nativeTurnKept, { threadId: thread });
+      const kept = [read, Story.succeed(Provider.nativeTurnKept, true)];
+      const failed = [
+        read,
+        Story.fail(
+          Provider.nativeTurnKept,
+          ({ driver, providerThreadId }) =>
+            new ProviderAdapter.ProviderAdapterReadThreadSnapshotError({
+              driver,
+              providerThreadId,
+              cause: new Error("Cannot read checkpoint"),
+            }),
+        ),
+      ];
+      return Story.make({
+        name: "stopped-checkpoints",
+        providers: { cursor: { driver: "cursor", scriptNativeTurnKept: true } },
+      })(
+        Story.runningTurn(thread, "first"),
+        stop,
+        Story.when(Thread.send(thread, "second")),
+        kept,
+        Story.turnStarts(thread, "second"),
+        stop,
+        Story.when(Thread.send(thread, "third")),
+        kept,
+        Story.turnStarts(thread, "third"),
+        stop,
+        Story.when(Thread.send(thread, "fourth")),
+        // Each pass loses one checkpoint and stops at the next readable one.
+        failed,
+        kept,
+        failed,
+        kept,
+        failed,
+        Story.when(Thread.queue(thread, "fifth")),
+        Story.turnStarts(thread, /fourth$/),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.turnStarts(thread, "fifth"),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.runs(thread, ["interrupted", "interrupted", "interrupted", "completed", "completed"]),
+      );
+    },
+  );
 });

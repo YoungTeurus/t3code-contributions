@@ -259,8 +259,7 @@ export const findBaselineSourceOrdinal = Effect.fn("findBaselineSourceOrdinal")(
   return undefined;
 });
 
-const CUT_TURN_SETTLED = "cut-turn-settled" as const;
-const EARLIER_TURN_ENDED = "earlier-turn-ended" as const;
+const RELOAD_TURN_START = "reload-turn-start" as const;
 const RETRY_ADMISSION = "retry-admission" as const;
 
 /**
@@ -1721,7 +1720,7 @@ export const layer: Layer.Layer<
         if (!repaired.committed) return;
         // The provider reported how a turn ended while this start waited for it to stop. That can
         // change what this start must send, so read the stored outcome.
-        if (repaired.storedEvents.length < repairEvents.length) return EARLIER_TURN_ENDED;
+        if (repaired.storedEvents.length < repairEvents.length) return RELOAD_TURN_START;
         const repairedTurns = new Map(
           repairEvents.map((event) => [event.payload.id, event.payload]),
         );
@@ -1979,10 +1978,9 @@ export const layer: Layer.Layer<
         if (!settled.committed && !(yield* isCurrentAttemptInStatus("starting"))) return;
         // The restarted start captures the same baseline; never let the two write at once.
         yield* baseline;
-        // Refused for a current run: the provider reported how a turn ended during the check, so
-        // read the stored outcome.
-        if (!settled.committed) return EARLIER_TURN_ENDED;
-        return CUT_TURN_SETTLED;
+        // A committed write dropped at least one prompt. Otherwise a previously stopped
+        // turn has ended. In either case the next start needs the new projection.
+        return RELOAD_TURN_START;
       }
       const preparedCompaction =
         session.applyPreparedCompaction === undefined ||
@@ -2028,7 +2026,7 @@ export const layer: Layer.Layer<
         if (applied === "settled" || applied === "stopped") return;
         if (applied === "switched") {
           yield* baseline;
-          return CUT_TURN_SETTLED;
+          return RELOAD_TURN_START;
         }
       }
       const loadFromProvider = Effect.fn("ProviderTurnStartService.loadFromProvider")(function* (
@@ -4052,26 +4050,14 @@ export const layer: Layer.Layer<
                 : undefined;
             const cwd = thread.worktreePath ?? project?.workspaceRoot;
             const shared = project ? yield* sharedCheckoutRoots(project, policyPaths) : undefined;
-            // Settling a turn a restart cut off, or moving to a compacted session, changes what a
-            // start reads, so it starts again; each can happen once.
-            const firstAttempt = start(input, captureStartingRun, admissionValid, shared?.paths);
-            // Each repeat follows an earlier turn's reported end, so the thread's turns bound it.
-            const startAttempt = Effect.gen(function* () {
-              let started = yield* firstAttempt;
-              while (started === EARLIER_TURN_ENDED) started = yield* firstAttempt;
+            const startAttempt = start(input, captureStartingRun, admissionValid, shared?.paths);
+            // Each repeat settles an earlier turn or consumes a prepared compaction. A history
+            // check can settle just one of several stopped turns on each pass.
+            const startSettled = Effect.gen(function* () {
+              let started = yield* startAttempt;
+              while (started === RELOAD_TURN_START) started = yield* startAttempt;
               return started;
             });
-            const startSettled = startAttempt.pipe(
-              Effect.filterOrElse(
-                (started) => started !== CUT_TURN_SETTLED,
-                () => startAttempt,
-              ),
-              Effect.filterOrElse(
-                (started) => started !== CUT_TURN_SETTLED,
-                () => startAttempt,
-              ),
-              Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
-            );
             if (cwd === undefined) return yield* startSettled;
             const resolvedCwd = path.resolve(cwd);
             return yield* withTurnStartReservation(
