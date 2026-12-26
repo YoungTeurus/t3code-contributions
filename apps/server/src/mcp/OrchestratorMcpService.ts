@@ -1,4 +1,5 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import {
   CommandId,
@@ -119,6 +120,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1780,6 +1782,7 @@ function threadListRowsWithinBudget(
 const make = Effect.gen(function* () {
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
   const observe = yield* HistoryReads.HistoryReads;
+  const sql = yield* SqlClient.SqlClient;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -4274,12 +4277,12 @@ const make = Effect.gen(function* () {
         input.settled === undefined &&
         statuses === null &&
         input.snoozed === undefined;
-      const listing = unfiltered
-        ? yield* threadManagement
-            .listActiveThreadPage({ projectId, cursor, limit })
-            .pipe(Effect.mapError(listFailure))
-        : yield* threadManagement
-            .listProjectThreads({
+      // A run can start or a thread can be snoozed while the page is being read.
+      // Keep the index, count and returned shells on the same SQLite snapshot.
+      const { page, counted, total, nowMs } = yield* Effect.gen(function* () {
+        const listing = unfiltered
+          ? yield* threadManagement.listActiveThreadPage({ projectId, cursor, limit })
+          : yield* threadManagement.listProjectThreads({
               threadId,
               projectId: projectId ?? undefined,
               includeSubagents: input.includeSubagents !== false,
@@ -4287,77 +4290,84 @@ const make = Effect.gen(function* () {
               // The index can rule out inactive threads. Shells still determine the exact status.
               liveCandidatesOnly,
               statuses: statuses === null || liveCandidatesOnly ? undefined : [...statuses],
-            })
-            .pipe(Effect.mapError(listFailure));
-      const nowMs = yield* Clock.currentTimeMillis;
-      // Shells are the costly part, so build them only for the threads the page needs.
-      const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
-        threads.length === 0
-          ? Effect.succeed([])
-          : threadManagement
-              .getShellSnapshot({
-                location: archived ? "archive" : "active",
-                threadIds: threads.map(({ id }) => id),
-              })
-              .pipe(
-                Effect.map((snapshot) => {
-                  const shells = archived ? snapshot.archivedThreads : snapshot.threads;
-                  const shellsById = new Map(shells.map((shell) => [shell.id, shell]));
-                  return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
-                }),
-                Effect.mapError(listFailure),
-              );
-      let page: ReadonlyArray<OrchestrationV2ThreadShell>;
-      // What `cursor` counts. A thread with no shell is in here and not in `page`.
-      let counted: ReadonlyArray<{ readonly id: ThreadId }>;
-      let total: number;
-      if ("total" in listing) {
-        total = listing.total;
-        counted = listing.threads;
-        page = yield* shellsOf(counted);
-      } else {
-        const titleContains =
-          input.titleContains === undefined ? undefined : foldSearchText(input.titleContains);
-        // Only a snooze that ends later can hold.
-        const maySnooze = ({ snoozedUntil }: ActiveThreadListEntry) =>
-          snoozedUntil != null && DateTime.toEpochMillis(snoozedUntil) > nowMs;
-        const candidates = listing
-          .filter(
-            (thread) =>
-              input.settled === undefined || threadSettlement(thread).settled === input.settled,
-          )
-          .filter(
-            (thread) =>
-              titleContains === undefined || foldSearchText(thread.title).includes(titleContains),
-          )
-          .filter((thread) => input.snoozed !== true || maySnooze(thread))
-          .filter(
-            ({ knownStatus }) =>
-              statuses === null || knownStatus === undefined || statuses.has(knownStatus),
-          );
-        // Status and snooze state are derived from the shell where the listing cannot settle them.
-        const undecided = candidates.filter(
-          (thread) =>
-            (statuses !== null && thread.knownStatus === undefined) ||
-            (input.snoozed !== undefined && maySnooze(thread)),
-        );
-        const undecidedIds = new Set(undecided.map(({ id }) => id));
-        const shells = new Map(
-          (yield* shellsOf(undecided))
-            .filter((thread) => statuses === null || statuses.has(threadStatus(thread)))
+            });
+        const nowMs = yield* Clock.currentTimeMillis;
+        // Shells are the costly part, so build them only for the threads the page needs.
+        const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
+          threads.length === 0
+            ? Effect.succeed([])
+            : threadManagement
+                .getShellSnapshot({
+                  location: archived ? "archive" : "active",
+                  threadIds: threads.map(({ id }) => id),
+                })
+                .pipe(
+                  Effect.map((snapshot) => {
+                    const shells = archived ? snapshot.archivedThreads : snapshot.threads;
+                    const shellsById = new Map(shells.map((shell) => [shell.id, shell]));
+                    return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
+                  }),
+                );
+        let page: ReadonlyArray<OrchestrationV2ThreadShell>;
+        // What `cursor` counts. A thread with no shell is in here and not in `page`.
+        let counted: ReadonlyArray<{ readonly id: ThreadId }>;
+        let total: number;
+        if ("total" in listing) {
+          total = listing.total;
+          counted = listing.threads;
+          page = yield* shellsOf(counted);
+        } else {
+          const titleContains =
+            input.titleContains === undefined ? undefined : foldSearchText(input.titleContains);
+          // Only a snooze that ends later can hold.
+          const maySnooze = ({ snoozedUntil }: ActiveThreadListEntry) =>
+            snoozedUntil != null && DateTime.toEpochMillis(snoozedUntil) > nowMs;
+          const candidates = listing
             .filter(
-              (thread) => input.snoozed === undefined || isSnoozed(thread, nowMs) === input.snoozed,
+              (thread) =>
+                input.settled === undefined || threadSettlement(thread).settled === input.settled,
             )
-            .map((shell) => [shell.id, shell]),
-        );
-        const matches = candidates.filter(({ id }) => !undecidedIds.has(id) || shells.has(id));
-        total = matches.length;
-        counted = matches.slice(cursor, cursor + limit);
-        for (const shell of yield* shellsOf(counted.filter(({ id }) => !shells.has(id)))) {
-          shells.set(shell.id, shell);
+            .filter(
+              (thread) =>
+                titleContains === undefined || foldSearchText(thread.title).includes(titleContains),
+            )
+            .filter((thread) => input.snoozed !== true || maySnooze(thread))
+            .filter(
+              ({ knownStatus }) =>
+                statuses === null || knownStatus === undefined || statuses.has(knownStatus),
+            );
+          // Status and snooze state are derived from the shell where the listing cannot settle them.
+          const undecided = candidates.filter(
+            (thread) =>
+              (statuses !== null && thread.knownStatus === undefined) ||
+              (input.snoozed !== undefined && maySnooze(thread)),
+          );
+          const undecidedIds = new Set(undecided.map(({ id }) => id));
+          const shells = new Map(
+            (yield* shellsOf(undecided))
+              .filter((thread) => statuses === null || statuses.has(threadStatus(thread)))
+              .filter(
+                (thread) =>
+                  input.snoozed === undefined || isSnoozed(thread, nowMs) === input.snoozed,
+              )
+              .map((shell) => [shell.id, shell]),
+          );
+          const matches = candidates.filter(({ id }) => !undecidedIds.has(id) || shells.has(id));
+          total = matches.length;
+          counted = matches.slice(cursor, cursor + limit);
+          for (const shell of yield* shellsOf(counted.filter(({ id }) => !shells.has(id)))) {
+            shells.set(shell.id, shell);
+          }
+          page = counted.flatMap(({ id }) => shells.get(id) ?? []);
         }
-        page = counted.flatMap(({ id }) => shells.get(id) ?? []);
-      }
+        return { page, counted, total, nowMs };
+      }).pipe(
+        sql.withTransaction,
+        // A server without a reader pool should still let other WAL connections write.
+        Effect.provideService(SqlClient.BeginTransaction, "BEGIN"),
+        NodeSqliteClient.readOnly,
+        Effect.mapError(listFailure),
+      );
       const currentThreadId = parent?.thread.id ?? null;
       const rows = page.map((shell) =>
         threadListRowFor(scope, projectId, listItemFromShell(scope, shell, nowMs)),
@@ -4895,6 +4905,7 @@ export const layer: Layer.Layer<
   | SecureRandom.SecureRandom
   | Digest.Digest
   | ThreadManagementService.ThreadManagementService
+  | SqlClient.SqlClient
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver
   | ProviderRegistry.ProviderRegistry
