@@ -364,18 +364,25 @@ it.effect("notifies the checkpoint worker once per 50 ms window, including the t
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("commits on the worker writer after a returning write timed out on a lock", () =>
+it.effect("reads a snapshot on the worker writer and recovers after a write times out", () =>
   Effect.gen(function* () {
     const { filename, other } = yield* makeTempDatabase;
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`PRAGMA busy_timeout = 0`;
-      yield* Effect.sync(() => other.exec("BEGIN IMMEDIATE"));
+      yield* Effect.sync(() =>
+        other.exec("BEGIN IMMEDIATE; UPDATE counters SET value = 1 WHERE id = 1"),
+      );
+      const read = sql
+        .withTransaction(sql`SELECT value FROM counters WHERE id = 1`.values)
+        .pipe(SqliteClient.readOnly);
+      assert.deepEqual(yield* read, [[0]]);
       const error = yield* sql`UPDATE counters SET value = 1 WHERE id = 1 RETURNING value`.pipe(
         Effect.flip,
       );
       assert.equal(error.reason._tag, "LockTimeoutError");
       yield* Effect.sync(() => other.exec("COMMIT"));
+      assert.deepEqual(yield* read, [[1]]);
 
       yield* sql.withTransaction(sql`UPDATE counters SET value = 2 WHERE id = 1`);
       assert.deepEqual(yield* sql`SELECT value FROM counters WHERE id = 1`.values, [[2]]);

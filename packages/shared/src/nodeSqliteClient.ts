@@ -1465,8 +1465,14 @@ const make = Effect.fn("makeWithDatabase")(function* (
     borrower,
     compiler,
     transactionAcquirer,
-    // BEGIN IMMEDIATE avoids read-then-write SQLITE_BUSY_SNAPSHOT, which busy_timeout cannot resolve.
-    beginTransaction: options.readonly === true ? "BEGIN" : "BEGIN IMMEDIATE",
+    // A read-only snapshot may fall back to the writer. It can still read alongside another
+    // connection's write. Keep IMMEDIATE for read-then-write work to avoid SQLITE_BUSY_SNAPSHOT.
+    begin: (conn, statement) =>
+      Effect.flatMap(ReadOnly, (reading) => {
+        const deferred = options.readonly === true || reading !== undefined;
+        const begin = statement ?? (deferred ? "BEGIN" : "BEGIN IMMEDIATE");
+        return Effect.asVoid(conn.executeUnprepared(begin, [], undefined));
+      }),
     onCommitFailure: (conn) => Effect.asVoid(conn.executeUnprepared("ROLLBACK", [], undefined)),
     spanAttributes: [
       ...(options.spanAttributes ? Object.entries(options.spanAttributes) : []),
