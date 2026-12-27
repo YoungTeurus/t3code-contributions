@@ -1029,6 +1029,7 @@ export const make = Effect.gen(function* () {
       yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
       return yield* readCommitted(projectId);
     },
+    (effect, input) => threadCommands.withProjectImportLock(input.projectId, effect),
   );
 
   const enrichShell = (shell: OrchestrationProjectShell) =>

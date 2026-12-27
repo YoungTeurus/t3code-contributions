@@ -104,6 +104,11 @@ type EffectCancellation = Omit<
   "threadId"
 >;
 
+type NativeThreadImport = Pick<
+  OrchestrationV2ProviderThread,
+  "id" | "driver" | "providerInstanceId" | "appThreadId" | "nativeThreadRef"
+> & { readonly projectId: ProjectId };
+
 export interface EventSinkV2Shape {
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
   readonly consumeProviderEvents: <A extends { readonly type: string }, E, R, E2, R2>(
@@ -127,11 +132,8 @@ export interface EventSinkV2Shape {
     readonly skipUnchangedNode?: boolean;
     /** Every event was just decoded with the domain schema, so the store may skip encoding it again. */
     readonly decoded?: boolean;
-    /** Return no events if another thread owns this native session at commit time. */
-    readonly unlessNativeThreadOwned?: Pick<
-      OrchestrationV2ProviderThread,
-      "driver" | "providerInstanceId" | "appThreadId" | "nativeThreadRef"
-    >;
+    /** Claim a native session only while the project exists and no other thread owns it. */
+    readonly unlessNativeThreadOwned?: NativeThreadImport;
     /** Return no events unless this holds at commit time. */
     readonly onlyIf?: Effect.Effect<boolean>;
     readonly guardPendingRequestCancellations?: boolean;
@@ -149,10 +151,7 @@ export interface EventSinkV2Shape {
     readonly updateDelegatedCompletionOnly?: boolean;
     /** Each provider-thread.updated keeps the stored row's contextUsage. */
     readonly keepStoredContextUsage?: boolean;
-    readonly unlessNativeThreadOwned?: Pick<
-      OrchestrationV2ProviderThread,
-      "driver" | "providerInstanceId" | "appThreadId" | "nativeThreadRef"
-    >;
+    readonly unlessNativeThreadOwned?: NativeThreadImport;
     readonly onlyIf?: Effect.Effect<boolean>;
     readonly guardPendingRequestCancellations?: boolean;
     readonly commandId?: CommandId;
@@ -938,7 +937,7 @@ const layerBase: Layer.Layer<
           );
         }
       }
-      const { committed } = yield* commitThenPublish(
+      const commit = commitThenPublish(
         projectedThreadIds(input.events),
         Effect.gen(function* () {
           if (
@@ -951,23 +950,41 @@ const layerBase: Layer.Layer<
           if (input.onlyIf !== undefined && !(yield* input.onlyIf)) {
             return { committed: [], outcomes: [] };
           }
-          // Check ownership in the same transaction that claims the native session.
+          // Deleting just a thread keeps it out of future imports. Removing its project releases
+          // the native session once detached, but the retained provider row must keep its owner.
           const imported = input.unlessNativeThreadOwned;
           if (imported?.nativeThreadRef != null) {
-            const owners = yield* sql`
-              SELECT 1
-              FROM orchestration_v2_projection_provider_threads
-              WHERE driver = ${imported.driver}
-                AND provider_instance_id = ${imported.providerInstanceId}
-                AND thread_id IS NOT ${imported.appThreadId}
+            const [conflict] = yield* sql<{ readonly detach_id: string | null }>`
+              SELECT NULL AS detach_id WHERE NOT EXISTS (
+                SELECT 1 FROM projection_projects
+                WHERE project_id = ${imported.projectId} AND deleted_at IS NULL
+              )
+              UNION ALL
+              SELECT NULL FROM orchestration_v2_projection_provider_threads
+              WHERE provider_thread_id = ${imported.id} AND thread_id IS NOT ${imported.appThreadId}
+              UNION ALL
+              SELECT detach.effect_id FROM orchestration_v2_projection_provider_threads AS provider
+              LEFT JOIN orchestration_v2_projection_threads AS owner
+                ON owner.thread_id = provider.thread_id
+              LEFT JOIN projection_projects AS project ON project.project_id = owner.project_id
+              LEFT JOIN orchestration_v2_effect_outbox AS detach
+                ON owner.deleted_at IS NOT NULL AND project.deleted_at IS NOT NULL
+                  AND detach.thread_id = owner.thread_id AND detach.effect_type = 'provider-session.detach'
+                  AND detach.status IN ('pending', 'running')
+                  AND (provider.provider_session_id IS NULL
+                    OR json_extract(detach.payload_json, '$.providerSessionId') = provider.provider_session_id)
+              WHERE provider.driver = ${imported.driver}
+                AND provider.provider_instance_id = ${imported.providerInstanceId}
+                AND provider.thread_id IS NOT ${imported.appThreadId}
                 AND (
                   CASE
-                    WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId')
+                    WHEN json_valid(provider.payload_json) THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId')
                   END
                 ) = ${imported.nativeThreadRef.nativeId}
+                AND (owner.deleted_at IS NULL OR project.deleted_at IS NULL OR detach.effect_id IS NOT NULL)
               LIMIT 1
             `;
-            if (owners.length > 0) return { committed: [], outcomes: [] };
+            if (conflict) return { committed: [], outcomes: [], detach: conflict.detach_id };
           }
           // Checkpoint capture can finish after a cohort writer reads its parent run.
           // Merge in this transaction so the event log and projection keep that completion.
@@ -1012,7 +1029,18 @@ const layerBase: Layer.Layer<
             yield* publishStoredEvents(committed, outcomes);
           }),
       );
-      return committed;
+      let result = yield* commit;
+      // The worker needs the writer to detach. Bound the total wait even if several old sessions match.
+      let deadline: number | undefined;
+      while (result.detach != null) {
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        deadline ??= now + 10_000;
+        yield* effectOutbox
+          .awaitSettled(result.detach)
+          .pipe(Effect.timeout(Math.max(0, deadline - now)));
+        result = yield* commit;
+      }
+      return result.committed;
     });
 
     const cancelUnsettledEffects = (threadId: ThreadId, cancellation?: EffectCancellation) =>

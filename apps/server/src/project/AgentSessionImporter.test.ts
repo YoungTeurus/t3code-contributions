@@ -120,6 +120,8 @@ function importId(source: ReturnType<typeof candidate>) {
 const seedOwner = Effect.fn(function* (
   source: ReturnType<typeof candidate>,
   lifecycle: "active" | "archived" | "deleted" = "active",
+  ownerProjectId = projectId,
+  retainedId?: OrchestrationV2ProviderThread["id"],
 ) {
   const sink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
@@ -128,7 +130,7 @@ const seedOwner = Effect.fn(function* (
   const threadId = ThreadId.make(`owner:${providerInstanceId}:${providerSessionId}`);
   const driver = ProviderDriverKind.make(provider);
   const providerThread: OrchestrationV2ProviderThread = {
-    id: ids.derive.providerThread({ driver, nativeThreadId }),
+    id: retainedId ?? ids.derive.providerThread({ driver, nativeThreadId }),
     driver,
     providerInstanceId,
     providerSessionId: null,
@@ -148,7 +150,7 @@ const seedOwner = Effect.fn(function* (
     createdBy: "user",
     creationSource: "web",
     id: threadId,
-    projectId,
+    projectId: ownerProjectId,
     title: "Native thread",
     providerInstanceId,
     modelSelection: { instanceId: providerInstanceId, model: source.thread.model },
@@ -412,7 +414,7 @@ const runtimeOf = Effect.fn(function* (threadId: ThreadId) {
 });
 
 it.effect(
-  "ignores owned sessions, including archived and deleted threads, but imports other instances and unowned sessions",
+  "imports native sessions after project deletion but keeps ownership within a live project",
   () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -425,7 +427,28 @@ it.effect(
       );
       const deleted = candidate(CODEX_MODEL_SELECTION, "deleted");
       const ownedPi = candidate(PI_MODEL_SELECTION, "owned-pi", "pi");
+      const removedProject = ProjectId.make("removed-project");
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO projection_projects (
+          project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+        ) VALUES (${removedProject}, 'Old project', '/workspace/project', '[]', ${timestamp}, ${timestamp}, ${timestamp})
+      `;
+      const released = candidate(
+        CLAUDE_MODEL_SELECTION,
+        "4b9db717-ff64-4631-b395-bac0022d55b3",
+        "claudeAgent",
+      );
+      const retained = candidate(CODEX_MODEL_SELECTION, "retained");
+      const renamed = candidate(CODEX_MODEL_SELECTION, "updated-native-ref");
+      const retainedId = (yield* IdAllocator.IdAllocatorV2).derive.providerThread({
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: retained.source.providerInstanceId,
+        nativeThreadId: nativeId(retained),
+      });
       const owners = [
+        yield* seedOwner(renamed, "deleted", removedProject, retainedId),
+        yield* seedOwner(released, "deleted", removedProject),
         yield* seedOwner(active),
         yield* seedOwner(archived, "archived"),
         yield* seedOwner(deleted, "deleted"),
@@ -443,18 +466,12 @@ it.effect(
       unowned.thread.omittedMessageCount = 1;
       unowned.worktree = { path: "/workspace/project/.claude/worktrees/feat ", branch: "feat" };
       const unownedPi = candidate(PI_MODEL_SELECTION, "unowned-pi", "pi");
-      const importer = yield* makeImporter([
-        active,
-        archived,
-        deleted,
-        ownedPi,
-        otherInstance,
-        unowned,
-        unownedPi,
-      ]);
+      const blocked = [active, archived, deleted, ownedPi, retained];
+      const expected = [otherInstance, unowned, unownedPi, released];
+      const importer = yield* makeImporter([...blocked, ...expected]);
 
-      expect(yield* importer.run).toEqual({ importedCount: 3, skippedCount: 0 });
-      for (const source of [active, archived, deleted, ownedPi]) {
+      expect(yield* importer.run).toEqual({ importedCount: expected.length, skippedCount: 0 });
+      for (const source of blocked) {
         const threadId = importId(source);
         expect(yield* Effect.option(projections.getThread(threadId))).toEqual(Option.none());
         expect(yield* events.read({ threadId }).pipe(Stream.runCollect)).toEqual([]);
@@ -471,8 +488,8 @@ it.effect(
             "event" in stored ? [stored.event.threadId] : [],
           ),
         ),
-      ).toEqual(new Set([importId(otherInstance), importId(unowned), importId(unownedPi)]));
-      for (const source of [otherInstance, unowned, unownedPi]) {
+      ).toEqual(new Set(expected.map(importId)));
+      for (const source of expected) {
         const threadId = importId(source);
         const records = yield* projections.getThreadRecords(threadId, [
           "messages",

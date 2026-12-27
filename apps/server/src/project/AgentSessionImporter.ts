@@ -482,11 +482,12 @@ const make = Effect.gen(function* () {
               payload: providerThread,
             },
           ];
+          const claim = { ...providerThread, projectId: input.projectId };
           // A deleted thread comes back as its transcript alone. Finish its purge, then create
           // it again in the tombstone: clients reload a thread whose replay holds a creation.
-          const committed = Option.isNone(existing)
-            ? yield* eventSink.write({ unlessNativeThreadOwned: providerThread, events })
-            : yield* threadCommands.withLock(
+          const write = Option.isNone(existing)
+            ? eventSink.write({ unlessNativeThreadOwned: claim, events })
+            : threadCommands.withLock(
                 threadId,
                 Effect.gen(function* () {
                   yield* maintenance.purgeDeletedThread(threadId);
@@ -502,7 +503,7 @@ const make = Effect.gen(function* () {
                   }
                   // The tombstone keeps the first import's creation event, and its id with it.
                   return yield* eventSink.write({
-                    unlessNativeThreadOwned: providerThread,
+                    unlessNativeThreadOwned: claim,
                     events: yield* Effect.forEach(events, (event) =>
                       Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
                         ...event,
@@ -512,6 +513,7 @@ const make = Effect.gen(function* () {
                   });
                 }),
               );
+          const committed = yield* threadCommands.withProjectImportLock(input.projectId, write);
           if (committed === null) return "thread-deleting" as const;
           if (committed.length === 0) return "existing" as const;
           yield* persistRuntime;
