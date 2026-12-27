@@ -342,10 +342,17 @@ export const make = Effect.gen(function* () {
         const error = read.items.findLast(
           (item) => item.type === "error" && item.runId === turnId,
         )?.text;
+        // The peer reports the failure class for its latest turn. A later turn on a
+        // shared thread must not take away the workflow step's retry.
+        const limited =
+          status === "failed" &&
+          read.thread.latestRunId === turnId &&
+          read.thread.lastErrorClass === "usage_limit";
         return {
           ending: status === "failed" ? "failed" : "stopped",
           detail: error ? `${status}: ${error}` : status,
           reply: "",
+          ...(limited ? { usageLimited: true } : {}),
         };
       }
       // The wait answered for a turn that has not ended. Asking again at once would spin.

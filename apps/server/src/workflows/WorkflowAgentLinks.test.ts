@@ -453,32 +453,42 @@ it.effect("a turn someone stopped there is stopped, and a refused link fails at 
   }),
 );
 
-it.effect("a turn that failed there reports the turn's error, not only its status", () =>
-  Effect.gen(function* () {
-    const failure = {
-      ...assistant(2, "turn-1", "Codex exited with code 1: connection reset"),
-      itemId: "item-error",
-      creationSource: "server",
-      type: "error",
-      status: "failed",
-    };
-    const page = readPage({ recentRuns: [threadRun("turn-1", "failed")], items: [failure] });
-    const there = peer({
-      t3_thread_wait: [{ ...waited, timedOut: false }],
-      t3_thread_read: [page, page, page],
-    });
-    const result = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
-      ),
-      there.layer,
-    );
-    assert.equal(result.ending, "failed");
-    assert.match(result.detail, /^failed: .*Codex exited with code 1: connection reset/);
+it.effect.each([
+  { latestRunId: "turn-1", lastErrorClass: "provider_error", limited: false },
+  { latestRunId: "turn-1", lastErrorClass: "usage_limit", limited: true },
+  { latestRunId: "turn-2", lastErrorClass: "usage_limit", limited: false },
+] as const)(
+  "a failed linked turn reports its own error with $lastErrorClass on $latestRunId",
+  ({ latestRunId, lastErrorClass, limited }) =>
+    Effect.gen(function* () {
+      const failure = {
+        ...assistant(2, "turn-1", "Codex exited with code 1: connection reset"),
+        itemId: "item-error",
+        creationSource: "server",
+        type: "error",
+        status: "failed",
+      };
+      const page = {
+        ...readPage({ recentRuns: [threadRun("turn-1", "failed")], items: [failure] }),
+        thread: { ...threadDetail, status: "failed", latestRunId, lastErrorClass },
+      };
+      const there = peer({
+        t3_thread_wait: [{ ...waited, timedOut: false }],
+        t3_thread_read: [page, page, page],
+      });
+      const result = yield* Effect.provide(
+        Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+          links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
+        ),
+        there.layer,
+      );
+      assert.equal(result.ending, "failed");
+      assert.equal(result.usageLimited === true, limited);
+      assert.match(result.detail, /^failed: .*Codex exited with code 1: connection reset/);
 
-    // The error comes with the status read: ending the step costs no extra call.
-    assert.equal(there.calls.filter((call) => call.tool === "t3_thread_read").length, 1);
-  }),
+      // The error comes with the status read: ending the step costs no extra call.
+      assert.equal(there.calls.filter((call) => call.tool === "t3_thread_read").length, 1);
+    }),
 );
 
 it.effect("a turn that ended without its result is waited past until a later turn gives it", () =>
