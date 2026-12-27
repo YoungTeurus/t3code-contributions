@@ -1642,6 +1642,19 @@ it.effect.each([
   }).pipe(Effect.provide(makeLayer())),
 );
 
+const countSqlQueries = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    let queries = 0;
+    const tracer = Tracer.make({
+      span(options) {
+        if (options.name === "sqlite") queries += 1;
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    yield* effect.pipe(Effect.withTracer(tracer));
+    return queries;
+  });
+
 it.effect("stopDelegatedTasks reads no finished child on its own", () =>
   Effect.gen(function* () {
     const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -1692,17 +1705,10 @@ it.effect("stopDelegatedTasks reads no finished child on its own", () =>
           ]),
         ],
       });
-      let queries = 0;
-      const tracer = Tracer.make({
-        span(options) {
-          if (options.name === "sqlite") queries += 1;
-          return new Tracer.NativeSpan(options);
-        },
-      });
       const commandId = CommandId.make(parentId);
-      yield* threads
-        .stopDelegatedTasks({ threadId: parentId, commandId })
-        .pipe(Effect.withTracer(tracer));
+      const queries = yield* countSqlQueries(
+        threads.stopDelegatedTasks({ threadId: parentId, commandId }),
+      );
       const stopped = yield* receipts.getByCommandId(CommandId.make(`${commandId}:stop:${busyId}`));
       expect(Option.isSome(stopped)).toBe(true);
       return queries;
@@ -1886,7 +1892,11 @@ it.effect(
       });
       yield* sql`DELETE FROM orchestration_events`;
 
-      yield* threads.stopDelegatedTasks(stop);
+      // A retry only needs the walk's initial read, even after the event log was pruned.
+      const reads = yield* countSqlQueries(
+        orchestrator.getThreadRecords(stopHistoryId, ["subagents"]),
+      );
+      expect(yield* countSqlQueries(threads.stopDelegatedTasks(stop))).toBeLessThanOrEqual(reads);
       const { subagents } = yield* threads.getThreadRecords(stopHistoryId, ["subagents"]);
       expect(subagents.map((task) => [task.id, task.remoteChild?.stopCount])).toEqual([
         ["finished", 1],

@@ -735,6 +735,8 @@ export interface ProjectionRecordFilter {
   readonly runtimeRequestStatuses?: ReadonlyArray<OrchestrationV2RuntimeRequest["status"]>;
   readonly contextTransferStatuses?: ReadonlyArray<OrchestrationV2ContextTransfer["status"]>;
   readonly subagentIds?: ReadonlyArray<NodeId>;
+  /** A retried Stop still walks local descendants, but remote tasks with their own receipt are done. */
+  readonly remoteStopCommandPrefix?: string;
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly subagentStatuses?: ReadonlyArray<OrchestrationV2Subagent["status"]>;
   readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
@@ -6610,6 +6612,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ${filter?.subagentStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.subagentStatuses)}))`}
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
+              ${
+                filter?.remoteStopCommandPrefix === undefined
+                  ? sql``
+                  : sql`AND (subagent.child_thread_id IS NOT NULL OR NOT EXISTS (
+                      SELECT 1 FROM orchestration_command_receipts AS receipt
+                      WHERE receipt.command_id = ${filter.remoteStopCommandPrefix} || subagent.subagent_id
+                        AND receipt.aggregate_kind = 'thread'
+                        AND receipt.aggregate_id = subagent.thread_id
+                        AND receipt.status = 'accepted'
+                        AND receipt.command_type IN ('delegated_task.remote.complete', 'delegated_task.remote.stop')
+                    ))`
+              }
               ${
                 filter?.subagentRemoteResult === undefined
                   ? sql``

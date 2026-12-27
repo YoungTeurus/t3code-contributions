@@ -2697,7 +2697,10 @@ const make = Effect.gen(function* () {
     "ThreadManagementService.stopRunningDelegatedTasks",
   )(function* (input, walk) {
     const { failures } = walk;
-    const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
+    const stopPrefix = `${input.commandId}:stop:`;
+    const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"], {
+      remoteStopCommandPrefix: stopPrefix,
+    });
     const activeChildThreadIds = new Set(
       subagents.flatMap((task) =>
         task.origin === "app_owned" &&
@@ -2725,13 +2728,14 @@ const make = Effect.gen(function* () {
         // A task in a linked environment ends here; its follower then stops it there.
         // One with its result keeps it, but its thread there may run follow-up work.
         if (task.remoteChild === undefined) continue;
+        const commandId = CommandId.make(`${stopPrefix}${task.id}`);
         if (task.result !== null) {
-          walk.finishedRemoteTasks.push({ ...input, taskId: task.id });
+          walk.finishedRemoteTasks.push({ ...input, commandId, taskId: task.id });
           continue;
         }
         yield* (input.remoteDispatch ?? dispatch)({
           type: "delegated_task.remote.complete",
-          commandId: CommandId.make(`${input.commandId}:stop:${task.id}`),
+          commandId,
           parentThreadId: input.threadId,
           taskId: task.id,
           status: "interrupted",
@@ -2825,11 +2829,11 @@ const make = Effect.gen(function* () {
     yield* stopRunningDelegatedTasks(input, walk);
     // A coordinator can have thousands of these, enough to use up the time a Stop has, so they
     // come after everything still running. Each shares its command id with the stop it would get
-    // while running: a retry then replays that one instead of stopping newer work there.
+    // while running, so a retry sees the same receipt and leaves newer work alone.
     for (const { taskId, threadId, commandId, remoteDispatch } of walk.finishedRemoteTasks) {
       yield* (remoteDispatch ?? dispatch)({
         type: "delegated_task.remote.stop",
-        commandId: CommandId.make(`${commandId}:stop:${taskId}`),
+        commandId,
         parentThreadId: threadId,
         taskId,
       }).pipe(
