@@ -90,7 +90,10 @@ export class PortDiscovery extends Context.Service<
     /**
      * Whether any of `threadIds` owns a listening local server started by an agent (not a terminal).
      */
-    readonly hasAgentServerForThreads: (threadIds: ReadonlySet<ThreadId>) => Effect.Effect<boolean>;
+    readonly hasAgentServerForThreads: (
+      threadIds: ReadonlySet<ThreadId>,
+      scopeUnit?: string,
+    ) => Effect.Effect<boolean>;
   }
 >()("t3/preview/PortScanner/PortDiscovery") {}
 
@@ -1432,7 +1435,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
 
   const hasAgentServerForThreads: PortDiscovery["Service"]["hasAgentServerForThreads"] = Effect.fn(
     "PortDiscovery.hasAgentServerForThreads",
-  )(function* (threadIds) {
+  )(function* (threadIds, scopeUnit) {
     if (threadIds.size === 0 || !listenerDiscovery) return false;
     return yield* scanSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1461,10 +1464,23 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
                 ),
               )
             : (yield* scanUnixListeners(resolveOwners)).owners;
-        return [...owners.values()].some(
-          (owner) =>
-            owner.terminal === null && owner.agent != null && threadIds.has(owner.agent.threadId),
+        const pids = [...owners].flatMap(([pid, owner]) =>
+          owner.terminal === null && owner.agent != null && threadIds.has(owner.agent.threadId)
+            ? [pid]
+            : [],
         );
+        if (pids.length === 0) return false;
+        if (scopeUnit === undefined || hostPlatform !== "darwin") return true;
+        // A scheduled run can start another agent in the same thread. Only rule a listener
+        // out when it carries a different launch marker. Some macOS processes hide theirs.
+        const launches = yield* MacProcessEnvironment.readMacProcessLaunches(
+          pids,
+          MacProcessEnvironment.AGENT_SCOPE_UNIT_ENV,
+        );
+        return pids.some((pid) => {
+          const unit = launches.get(pid)?.value;
+          return !unit || unit === scopeUnit;
+        });
       }).pipe(
         Effect.ensuring(
           Effect.gen(function* () {

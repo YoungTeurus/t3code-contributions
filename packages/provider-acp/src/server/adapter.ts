@@ -13653,6 +13653,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           canResumeAfterRestart: canLoadSession || canResumeSession,
           ...(flavor.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: flavor.idleTimeoutMs }),
           events: Stream.fromEffectRepeat(Queue.take(events)),
+          // Client terminals belong to the session and can keep a previous runtime's launch marker.
+          agentScopeUnit: () =>
+            clientTerminals === undefined ? runtime.agentScopeUnit : undefined,
           hasPendingBackgroundWork: sessionHasPendingBackgroundWork,
           ...(flavor.postSettleCommandHold === undefined
             ? {}

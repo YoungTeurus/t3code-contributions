@@ -3,6 +3,8 @@ import * as NodeModule from "node:module";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
+export const AGENT_SCOPE_UNIT_ENV = "T3CODE_AGENT_SCOPE_UNIT";
+
 const LIB_SYSTEM = "t3-macos-process-environment";
 // sys/sysctl.h
 const CTL_KERN = 1;

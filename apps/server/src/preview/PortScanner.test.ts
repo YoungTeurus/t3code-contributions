@@ -1457,6 +1457,7 @@ effectIt.effect("finds an agent's macOS server whose process.title hides its env
     const scanner = yield* PortScanner.PortDiscovery;
     // Without this the idle release closes the session and kills the server with it.
     expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
+    expect(yield* scanner.hasAgentServerForThreads(new Set([thread]), "next.launch")).toBe(true);
   }).pipe(Effect.provide(layer), Effect.provideService(MacProcessEnvironment.NativeBinding, null));
 });
 
@@ -1464,7 +1465,7 @@ effectIt.effect("finds a renamed macOS server that was reparented to launchd", (
   const thread = ThreadId.make("thread-agent");
   // What the kernel returns once `process.title` has padded the arguments with NULs.
   const kernelArguments = Buffer.from(
-    `\x03\0\0\0/usr/local/bin/node\0\0next-server\0\0\0\0\0PATH=/usr/bin\0${PortScanner.AGENT_THREAD_ENV}=${thread}\0`,
+    `\x03\0\0\0/usr/local/bin/node\0\0next-server\0\0\0\0\0PATH=/usr/bin\0${PortScanner.AGENT_THREAD_ENV}=${thread}\0T3CODE_AGENT_SCOPE_UNIT=owner.launch\0`,
   );
   const layer = layerScanner.pipe(
     Layer.provide(
@@ -1490,6 +1491,8 @@ effectIt.effect("finds a renamed macOS server that was reparented to launchd", (
   return Effect.gen(function* () {
     const scanner = yield* PortScanner.PortDiscovery;
     expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
+    expect(yield* scanner.hasAgentServerForThreads(new Set([thread]), "owner.launch")).toBe(true);
+    expect(yield* scanner.hasAgentServerForThreads(new Set([thread]), "next.launch")).toBe(false);
   }).pipe(
     Effect.provide(layer),
     Effect.provideService(MacProcessEnvironment.NativeBinding, {

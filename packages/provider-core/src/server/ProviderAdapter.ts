@@ -917,6 +917,8 @@ export type ProviderAdapterSubagentOutcome = {
 };
 
 export interface ProviderAdapterSessionRuntime {
+  /** A replacement process in the same session has its own descendants. */
+  readonly agentScopeUnit?: () => string | undefined;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly providerSessionId: ProviderSessionId;

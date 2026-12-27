@@ -613,12 +613,17 @@ export const layerWithOptions = (
       const internetAddress = yield* HostProcess.InternetAddress;
       const networkInterfaces = yield* HostProcess.NetworkInterfaces;
       const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
-      const hasListeningAgentServerFor = (threadIds: ReadonlySet<ThreadId>) =>
-        Option.isNone(portDiscovery) || threadIds.size === 0
-          ? Effect.succeed(false)
-          : portDiscovery.value
-              .hasAgentServerForThreads(threadIds)
-              .pipe(Effect.catchCause(() => Effect.succeed(false)));
+      const hasListeningAgentServerFor = Effect.fnUntraced(function* (
+        threadIds: ReadonlySet<ThreadId>,
+        runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+      ) {
+        if (Option.isNone(portDiscovery) || threadIds.size === 0) return false;
+        const unit = runtime.agentScopeUnit?.();
+        const listening = yield* portDiscovery.value
+          .hasAgentServerForThreads(threadIds, unit)
+          .pipe(Effect.catchCause(() => Effect.succeed(false)));
+        return listening || runtime.agentScopeUnit?.() !== unit;
+      });
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
       // Read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
@@ -2219,7 +2224,7 @@ export const layerWithOptions = (
           // dev server the agent started while its thread is still active.
           const hasListeningAgentServer = runtimeProcessBound
             ? false
-            : yield* hasListeningAgentServerFor(entry.attachedThreadIds);
+            : yield* hasListeningAgentServerFor(entry.attachedThreadIds, probedRuntime);
           const holdsSkillHooks =
             probedRuntime.holdsSkillHooks !== undefined && (yield* probedRuntime.holdsSkillHooks);
           const hasPendingWork =
@@ -2918,7 +2923,7 @@ export const layerWithOptions = (
               if (
                 hasPendingWork ||
                 (input.archiveOnly !== true &&
-                  (yield* hasListeningAgentServerFor(new Set([input.threadId]))))
+                  (yield* hasListeningAgentServerFor(new Set([input.threadId]), entry.runtime)))
               ) {
                 return "retry" as const;
               }

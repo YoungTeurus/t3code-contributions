@@ -159,7 +159,7 @@ function makeWindows(): AgentScopeShape {
 
 // macOS has no scope or job to hold a process tree. A launch is marked with this variable
 // instead: its descendants inherit it, and keep it once launchd adopts them.
-const MAC_UNIT_VARIABLE = "T3CODE_AGENT_SCOPE_UNIT";
+const MAC_UNIT_VARIABLE = MacProcessEnvironment.AGENT_SCOPE_UNIT_ENV;
 // One pass serves every agent that ended meanwhile, after their jobs had time to end themselves.
 const MAC_REAP_DELAY = "2 seconds";
 const MAC_TERMINATE_GRACE = "2 seconds";
